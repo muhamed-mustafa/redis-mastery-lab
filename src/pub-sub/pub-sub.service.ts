@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import type { RedisClientType } from "redis";
 import { RedisService } from "../redis/redis.service.js";
+import { PUB_SUB_CHANNELS } from "./pub-sub.channels.js";
 
 @Injectable()
 export class PubSubService implements OnModuleInit, OnModuleDestroy {
@@ -17,9 +18,12 @@ export class PubSubService implements OnModuleInit, OnModuleDestroy {
 
     await this.subscriber.connect();
 
-    await this.subscriber.subscribe("order.created", (message) => {
-      console.log("Received order event:", message);
-    });
+    await this.subscriber.subscribe(
+      PUB_SUB_CHANNELS.ORDER_CREATED,
+      (message) => {
+        console.log("Received order event:", message);
+      },
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
