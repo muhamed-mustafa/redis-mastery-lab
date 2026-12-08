@@ -8,7 +8,10 @@ import { RedisService } from "../redis/redis.service.js";
 
 const MESSAGE_TIMEOUT_MS = 5_000;
 
-function waitWithTimeout<T>(promise: Promise<T>, eventName: string): Promise<T> {
+function waitWithTimeout<T>(
+  promise: Promise<T>,
+  eventName: string,
+): Promise<T> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
 
   const timeoutPromise = new Promise<never>((_, reject) => {

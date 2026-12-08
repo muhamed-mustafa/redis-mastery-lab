@@ -1,86 +1,41 @@
 # Redis Mastery Lab
 
-A small NestJS lab that builds a correct Redis read-through cache step by step: cache-aside, TTL, invalidation, stampede protection, and lock-guarded cache consistency.
-
-![NestJS](https://img.shields.io/badge/NestJS-11-E0234E) ![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6) ![node--redis](https://img.shields.io/badge/node--redis-6-DC382D) ![Vitest](https://img.shields.io/badge/tested%20with-Vitest-6E9F18)
-
-## About
-
-This is a learning project, not a product. It takes one deliberately tiny domain (a two-item product catalog held in memory) and uses it to work through the problems that appear once a cache sits in front of a data source: stale reads, thundering herds on a cold key, locks that expire mid-operation, and a slow reader overwriting fresh data.
-
-Each topic was developed on its own feature branch and merged in order, so the commit history reads as a progression from a naive cache-aside lookup to a token-owned distributed lock with renewal and Lua-guarded writes.
-
-The data source is an in-memory array. There is no database; the focus is entirely on the Redis side.
-
-## What's Covered
-
-| Pattern | Where | What it models |
-| --- | --- | --- |
-| Cache-aside (lazy loading) | `ProductsService.findById` | Read from `product:{id}` first; on a miss, load from the source and populate the cache. |
-| TTL expiry | `SET ... EX 30` | Cached products expire after 30 seconds, bounding how long a stale entry can live. |
-| Invalidation on write | `ProductsService.update` | A price update deletes the cached entry so the next read repopulates it. |
-| Cache stampede protection | `SET lock:product:{id} <token> NX PX 10000` | Only one caller rebuilds a missing key. Others poll the cache every 50 ms for up to 2 s, then fail with `503`. |
-| Double-checked read | `findById`, after lock acquisition | The cache is re-read once the lock is held, so a caller that waited does not reload the source. |
-| Token-owned lock release | `RELEASE_LOCK_SCRIPT` (Lua) | Compare-and-delete: a caller can only release a lock it still owns. |
-| Lock renewal (watchdog) | `startLockRenewal`, `RENEW_LOCK_SCRIPT` (Lua) | The 10 s lock is extended every 5 s while work is in flight. Losing ownership aborts the operation. |
-| Fenced cache writes | `SET_CACHE_IF_LOCK_OWNED_SCRIPT`, `DELETE_CACHE_IF_LOCK_OWNED_SCRIPT` (Lua) | The cache is written or invalidated atomically, and only if the caller still holds the lock. This is what prevents a slow reader from caching a pre-update value. |
-
-Reads and writes for the same product share one lock key, so an update cannot interleave with an in-flight cache rebuild.
-
-All of the above is built on Redis strings and `EVAL`. Other data structures (hashes, lists, sets, sorted sets, streams) and Pub/Sub are not covered yet.
+A NestJS learning project for practical Redis patterns. It uses a small in-memory product catalog so the examples can focus on Redis behavior instead of database setup.
 
 ## Architecture
 
-```
-src/
-├── main.ts                       # Bootstrap, listens on PORT (default 8000)
-├── app.module.ts
-├── app.controller.ts             # GET / (Nest starter endpoint)
-├── app.service.ts
-├── common/utils/sleep.ts
-├── redis/
-│   ├── redis.module.ts           # Exports RedisService
-│   ├── redis.service.ts          # node-redis client, connect/quit on module lifecycle
-│   └── redis-lock.scripts.ts     # The four Lua scripts
-└── products/
-    ├── products.module.ts
-    ├── products.controller.ts    # GET and PATCH /products/:id
-    ├── products.service.ts       # All caching and locking logic
-    ├── products.service.spec.ts  # Unit tests
-    ├── products.constants.ts     # MAX_WAIT_MS, RETRY_DELAY_MS
-    └── product.interface.ts
-data/
-└── products.json                 # Sample data, not currently loaded by the app
-```
+- `RedisModule` owns a shared `node-redis` client. It connects during Nest module initialization and quits during shutdown. `REDIS_URL` selects the Redis endpoint.
+- `ProductsModule` implements cache-aside reads and lock-guarded price updates. The product cache uses a 30-second TTL. A token-owned Redis lock prevents concurrent cache rebuilds; reads double-check after acquiring the lock, renew the lock while work is in flight, and use Lua scripts to fence cache writes and invalidations to the current lock owner.
+- `RateLimitingModule` exposes fixed-window, sliding-window log, sliding-window counter, and combined IP/user limit examples. Redis Lua scripts perform each counter/window update atomically.
+- `PubSubModule` subscribes to the `order.created` channel at startup, logs received messages, and publishes messages through a controller. Pub/Sub uses a dedicated duplicated Redis subscriber connection and the shared client for publishing.
+- The app enables Nest shutdown hooks so Redis connections close with the application.
 
-Two feature modules. `RedisModule` owns a single node-redis client: it connects in `onModuleInit`, quits in `onModuleDestroy`, and hands the raw client out through `RedisService.getClient()`. `ProductsModule` imports it and keeps all cache and lock logic in `ProductsService`; the controller only maps `null` to `404`.
+The product source is an in-memory array containing products `1` (Keyboard) and `2` (Mouse). Updates do not survive a restart. `data/products.json` is sample data and is not loaded by the application.
 
-The Lua scripts live in one file as string constants and are sent with `EVAL` on each call. The project is ESM (`"type": "module"`, `NodeNext` resolution) with TypeScript in strict mode.
+## Redis concepts implemented
 
-## Tech Stack
+- Cache-aside lookup and 30-second cache TTL
+- Cache invalidation after product updates
+- Stampede protection with a token-owned distributed lock, double-checking, lock renewal, and bounded waiting
+- Lua compare-and-act scripts for lock release, lock renewal, fenced cache writes, and cache invalidation
+- Fixed-window, sliding-window log, sliding-window counter, and IP plus user rate limiting
+- Redis Pub/Sub with an order-created publisher and subscriber
 
-- NestJS 11 on Express
-- TypeScript 5.9 (strict, ESM)
-- node-redis 6 (`redis` package)
-- Vitest 4
-- Prettier 3
+Redis Streams, persistence, and a database-backed product source are not implemented.
+
+## Requirements and setup
+
+- Node.js (current LTS recommended)
 - pnpm
+- Docker, or another Redis server
 
-## Getting Started
-
-### Prerequisites
-
-- Node.js (a current LTS release; the repository does not pin a version)
-- pnpm
-- A Redis server reachable from your machine. The quickest option is Docker:
+Start Redis with Docker:
 
 ```bash
 docker run -d --name redis-lab -p 6379:6379 redis:7
 ```
 
-The repository does not ship a Docker Compose file.
-
-### Install and run
+Install and start the app:
 
 ```bash
 git clone https://github.com/muhamed-mustafa/redis-mastery-lab.git
@@ -89,77 +44,69 @@ pnpm install
 pnpm start:dev
 ```
 
-The server listens on `http://localhost:8000`. Redis must be running before startup, because the client connects during module initialization.
+The app listens on port `8000` by default. Redis must be reachable during app startup because both the shared client and Pub/Sub subscriber connect as Nest modules initialize. The repository does not include Docker Compose or automatic `.env` loading.
 
-Other scripts:
+### Environment variables
 
-| Script | Purpose |
-| --- | --- |
-| `pnpm start` | Run once without watch mode |
-| `pnpm build` | Compile to `dist/` |
-| `pnpm start:prod` | Run the compiled build (`node dist/main.js`) |
-| `pnpm format` / `pnpm format:check` | Prettier write / check |
-
-## Environment Variables
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `PORT` | `8000` | HTTP port |
+| Variable    | Default                  | Purpose              |
+| ----------- | ------------------------ | -------------------- |
+| `PORT`      | `8000`                   | HTTP listen port     |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
 
-Both are optional. They are read directly from `process.env`; the app does not load a `.env` file, so set them in your shell.
+Set these in the shell before starting the app. For example, in PowerShell:
 
-## API Overview
+```powershell
+$env:PORT = "8000"
+$env:REDIS_URL = "redis://localhost:6379"
+pnpm start:dev
+```
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/` | Nest starter endpoint, returns `Hello World!` |
-| `GET` | `/products/:id` | Fetch a product through the cache. `404` if it does not exist, `503` if the cache could not be rebuilt within 2 s. |
-| `PATCH` | `/products/:id` | Update a product's price and invalidate its cache entry. Body: `{ "price": number }`. `404` if it does not exist, `503` if the product's lock is currently held. |
+## Endpoints
 
-Seed products have ids `1` and `2`.
+| Method  | Path                                    | Purpose                                                                                                                                           |
+| ------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`   | `/`                                     | Nest starter greeting                                                                                                                             |
+| `GET`   | `/products/:id`                         | Read a product through cache-aside. Returns 404 for an unknown product and 503 if the cache lock cannot be acquired in time.                      |
+| `PATCH` | `/products/:id`                         | Update a product price and invalidate its cache. Send `{ "price": 1500 }`. Returns 404 for an unknown product and 503 if the lock is unavailable. |
+| `GET`   | `/rate-limiting/test`                   | Fixed-window example; requires an `x-user-id` header. Default limit: 5 requests per 60 seconds per user.                                          |
+| `GET`   | `/rate-limiting/sliding-window-log`     | Sliding-window log example; requires `x-user-id`.                                                                                                 |
+| `GET`   | `/rate-limiting/sliding-window-counter` | Weighted sliding-window counter example; requires `x-user-id`.                                                                                    |
+| `GET`   | `/rate-limiting/ip-user`                | Applies separate limits of 100 requests per IP and 50 per user per 60 seconds; requires `x-user-id`.                                              |
+| `POST`  | `/pub-sub/publish/order-created`        | Publish the non-empty `message` string from `{ "message": "..." }` to the `order.created` channel. Returns the subscriber count.                  |
+
+Rate-limited requests receive HTTP 429 when denied and HTTP 400 when the required user ID is missing. The Pub/Sub subscriber logs received order events to the application console.
+
+Examples:
 
 ```bash
 curl http://localhost:8000/products/1
-
-curl -X PATCH http://localhost:8000/products/1 \
-  -H "Content-Type: application/json" \
-  -d '{"price": 1500}'
+curl -X PATCH http://localhost:8000/products/1 -H "Content-Type: application/json" -d '{"price":1500}'
+curl -H "x-user-id: learner-1" http://localhost:8000/rate-limiting/test
+curl -X POST http://localhost:8000/pub-sub/publish/order-created -H "Content-Type: application/json" -d '{"message":"order-123"}'
 ```
 
-The service logs `Cache HIT`, `Cache MISS`, and `Cache HIT AFTER WAIT` to the console, which makes the behaviour easy to follow while issuing requests.
-
-## Testing
+## Scripts and verification
 
 ```bash
-pnpm test            # run all tests once
-pnpm test:watch      # watch mode
-pnpm test:products   # only the ProductsService spec
+pnpm build             # TypeScript/Nest production build
+pnpm test              # Vitest suite
+pnpm test:products      # Product service tests
+pnpm format:check       # Prettier check
+pnpm format            # Apply Prettier formatting
 ```
 
-The suite is a single spec with 10 unit tests for `ProductsService`. It runs against a mocked Redis client, so no Redis server is needed. It covers cache hits and misses, missing products, invalidation on update, ten concurrent readers resulting in a single source load and a single cache write, the lock-wait timeout, error preservation when lock release fails, and a read/update interleaving that would otherwise leave stale data in the cache.
+Most tests mock Redis. The Pub/Sub publisher test is an integration test that connects to `REDIS_URL`, publishes to a unique channel, and verifies delivery, so a reachable Redis instance is required for the full suite. The Lua-focused unit tests inspect script contents or mock `eval`; they do not execute the scripts against Redis.
 
-Because Redis is mocked, the Lua scripts themselves are not executed by the tests.
+There is no ESLint dependency or lint script configured in this repository.
 
-## Project Status / Roadmap
+## Known limitations and planned work
 
-Work in progress. The caching and locking chapter is complete; the rest of the lab is not started.
-
-Known limitations:
-
-- Products live in an in-memory array, so updates are lost on restart. `data/products.json` is not wired in.
-- `PATCH` does not validate the request body.
-- `update` fails fast with `503` when the lock is held instead of waiting, unlike reads.
-- Missing products are not cached, so repeated lookups for unknown ids always reach the source.
-- The lock is a single-instance lock. It is not Redlock and makes no guarantees across a Redis failover.
-- Timings (30 s TTL, 10 s lock, 5 s renewal) are hard-coded.
-
-Possible next steps:
-
-- Integration tests against a real Redis instance, including the Lua scripts and lock renewal
-- Docker Compose file and a `.env.example`
-- Negative caching and TTL jitter
-- Further Redis topics: hashes, sorted sets, Pub/Sub, streams, rate limiting
+- Product data is in memory and resets on restart; product update input does not have DTO-based validation.
+- Cache and lock timing values are fixed in code, including the 30-second cache TTL and the 2-second read lock wait.
+- Rate limiting examples use fixed limits and expose demonstration endpoints rather than applying a shared production policy or HTTP guard to business routes.
+- Pub/Sub delivery is transient; the subscriber only logs events, and messages published while no subscriber is connected are not retained.
+- Lua script tests do not replace testing against a real Redis server. Redis failover behavior and multi-instance deployments are not covered.
+- Planned: Redis Streams, real-Redis Lua and cache consistency integration coverage, persistent product storage, configurable policies, and Docker Compose setup.
 
 ---
 
