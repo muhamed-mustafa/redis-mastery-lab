@@ -4,6 +4,10 @@ import { Model } from "mongoose";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaymentsService } from "./payments.service.js";
 import {
+  OutboxEventDocument,
+  OutboxEventStatus,
+} from "./schemas/outbox-event.schema.js";
+import {
   Payment,
   PaymentDocument,
   PaymentStatus,
@@ -20,6 +24,7 @@ function hashAmount(value: number): string {
 
 function paymentRecord(overrides: Partial<Payment> = {}): PaymentDocument {
   return {
+    _id: { toString: () => "payment-id-1" },
     amount,
     status: PaymentStatus.Processing,
     clientIdempotencyKey,
@@ -38,38 +43,76 @@ describe("PaymentsService", () => {
   let paymentModel: {
     create: ReturnType<typeof vi.fn>;
     findOne: ReturnType<typeof vi.fn>;
+    db: { startSession: ReturnType<typeof vi.fn> };
+  };
+  let outboxEventModel: { create: ReturnType<typeof vi.fn> };
+  let session: {
+    withTransaction: ReturnType<typeof vi.fn>;
+    endSession: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
+    session = {
+      withTransaction: vi.fn(async (callback: () => Promise<unknown>) =>
+        callback(),
+      ),
+      endSession: vi.fn().mockResolvedValue(undefined),
+    };
     paymentModel = {
       create: vi.fn(),
       findOne: vi.fn(),
+      db: { startSession: vi.fn().mockResolvedValue(session) },
     };
+    outboxEventModel = { create: vi.fn().mockResolvedValue([]) };
     service = new PaymentsService(
       paymentModel as unknown as Model<PaymentDocument>,
+      outboxEventModel as unknown as Model<OutboxEventDocument>,
     );
   });
 
-  it("creates a processing payment with a deterministic request hash", async () => {
+  it("creates a payment and pending outbox event in one transaction", async () => {
     const createdPayment = paymentRecord();
     paymentModel.findOne.mockReturnValue({
       exec: vi.fn().mockResolvedValue(null),
     });
-    paymentModel.create.mockResolvedValue(createdPayment);
+    paymentModel.create.mockResolvedValue([createdPayment]);
 
     const result = await service.createPayment(amount, clientIdempotencyKey);
 
     expect(result).toBe(createdPayment);
-    expect(paymentModel.create).toHaveBeenCalledWith({
-      amount,
-      status: PaymentStatus.Processing,
-      clientIdempotencyKey,
-      gatewayIdempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/i),
-      requestHash: hashAmount(amount),
-    });
+    expect(session.withTransaction).toHaveBeenCalledOnce();
+    expect(paymentModel.create).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          amount,
+          status: PaymentStatus.Processing,
+          clientIdempotencyKey,
+          gatewayIdempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+          requestHash: hashAmount(amount),
+        }),
+      ],
+      { session },
+    );
+    expect(outboxEventModel.create).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          eventId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+          eventType: "payment.created",
+          aggregateId: "payment-id-1",
+          payload: {
+            paymentId: "payment-id-1",
+            amount,
+            status: PaymentStatus.Processing,
+          },
+          status: OutboxEventStatus.Pending,
+        }),
+      ],
+      { session },
+    );
+    expect(session.endSession).toHaveBeenCalledOnce();
   });
 
-  it("returns an existing payment for the same key and request", async () => {
+  it("returns an existing payment without creating another outbox event", async () => {
     const existingPayment = paymentRecord();
     paymentModel.findOne.mockReturnValue({
       exec: vi.fn().mockResolvedValue(existingPayment),
@@ -79,9 +122,11 @@ describe("PaymentsService", () => {
 
     expect(result).toBe(existingPayment);
     expect(paymentModel.create).not.toHaveBeenCalled();
+    expect(outboxEventModel.create).not.toHaveBeenCalled();
+    expect(paymentModel.db.startSession).not.toHaveBeenCalled();
   });
 
-  it("throws conflict when a key is reused with a different amount", async () => {
+  it("throws conflict when a key is reused with a different request", async () => {
     const existingPayment = paymentRecord({
       requestHash: hashAmount(amount + 1),
     });
@@ -93,9 +138,10 @@ describe("PaymentsService", () => {
       service.createPayment(amount, clientIdempotencyKey),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(paymentModel.create).not.toHaveBeenCalled();
+    expect(outboxEventModel.create).not.toHaveBeenCalled();
   });
 
-  it("returns the stored payment when concurrent identical creates hit E11000", async () => {
+  it("returns the winner after concurrent identical creates hit E11000", async () => {
     let lookupCount = 0;
     let storedPayment: PaymentDocument | null = null;
 
@@ -105,13 +151,13 @@ describe("PaymentsService", () => {
         return lookupCount <= 2 ? null : storedPayment;
       }),
     }));
-    paymentModel.create.mockImplementation(async (attributes) => {
+    paymentModel.create.mockImplementation(async ([attributes]) => {
       if (storedPayment) {
         throw duplicateKeyError();
       }
 
       storedPayment = paymentRecord(attributes);
-      return storedPayment;
+      return [storedPayment];
     });
 
     const results = await Promise.all([
@@ -125,9 +171,10 @@ describe("PaymentsService", () => {
       results[1].gatewayIdempotencyKey,
     );
     expect(paymentModel.create).toHaveBeenCalledTimes(2);
+    expect(outboxEventModel.create).toHaveBeenCalledOnce();
   });
 
-  it("throws conflict when concurrent duplicate creates have different amounts", async () => {
+  it("returns conflict when concurrent duplicate creates use different amounts", async () => {
     let lookupCount = 0;
     let storedPayment: PaymentDocument | null = null;
 
@@ -137,13 +184,13 @@ describe("PaymentsService", () => {
         return lookupCount <= 2 ? null : storedPayment;
       }),
     }));
-    paymentModel.create.mockImplementation(async (attributes) => {
+    paymentModel.create.mockImplementation(async ([attributes]) => {
       if (storedPayment) {
         throw duplicateKeyError();
       }
 
       storedPayment = paymentRecord(attributes);
-      return storedPayment;
+      return [storedPayment];
     });
 
     const results = await Promise.allSettled([

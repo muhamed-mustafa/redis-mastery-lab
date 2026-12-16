@@ -11,6 +11,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import { PaymentsService } from "../../src/payments/payments.service.js";
 import {
@@ -19,6 +20,12 @@ import {
   PaymentSchema,
   PaymentStatus,
 } from "../../src/payments/schemas/payment.schema.js";
+import {
+  OutboxEvent,
+  OutboxEventDocument,
+  OutboxEventSchema,
+  OutboxEventStatus,
+} from "../../src/payments/schemas/outbox-event.schema.js";
 
 const testDatabaseName = "redis_mastery_payments_integration_test";
 const mongoUri =
@@ -38,6 +45,7 @@ describe("PaymentsService (MongoDB integration)", () => {
   let testingModule: TestingModule;
   let service: PaymentsService;
   let paymentModel: Model<PaymentDocument>;
+  let outboxEventModel: Model<OutboxEventDocument>;
   let clientIdempotencyKey: string;
 
   beforeAll(async () => {
@@ -46,6 +54,7 @@ describe("PaymentsService (MongoDB integration)", () => {
         MongooseModule.forRoot(mongoUri),
         MongooseModule.forFeature([
           { name: Payment.name, schema: PaymentSchema },
+          { name: OutboxEvent.name, schema: OutboxEventSchema },
         ]),
       ],
       providers: [PaymentsService],
@@ -55,7 +64,10 @@ describe("PaymentsService (MongoDB integration)", () => {
     paymentModel = testingModule.get<Model<PaymentDocument>>(
       getModelToken(Payment.name),
     );
-    await paymentModel.init();
+    outboxEventModel = testingModule.get<Model<OutboxEventDocument>>(
+      getModelToken(OutboxEvent.name),
+    );
+    await Promise.all([paymentModel.init(), outboxEventModel.init()]);
   });
 
   beforeEach(() => {
@@ -63,7 +75,11 @@ describe("PaymentsService (MongoDB integration)", () => {
   });
 
   afterEach(async () => {
-    await paymentModel.deleteMany({});
+    vi.restoreAllMocks();
+    await Promise.all([
+      paymentModel.deleteMany({}),
+      outboxEventModel.deleteMany({}),
+    ]);
   });
 
   afterAll(async () => {
@@ -81,6 +97,41 @@ describe("PaymentsService (MongoDB integration)", () => {
     await expect(
       paymentModel.countDocuments({ clientIdempotencyKey }),
     ).resolves.toBe(1);
+
+    const event = await outboxEventModel
+      .findOne({ aggregateId: payment._id.toString() })
+      .exec();
+    expect(event).toMatchObject({
+      eventType: "payment.created",
+      aggregateId: payment._id.toString(),
+      payload: {
+        paymentId: payment._id.toString(),
+        amount: payment.amount,
+        status: payment.status,
+      },
+      status: OutboxEventStatus.Pending,
+    });
+    expect(event?.eventId).toBeTruthy();
+    await expect(
+      outboxEventModel.countDocuments({ aggregateId: payment._id.toString() }),
+    ).resolves.toBe(1);
+  });
+
+  it("rolls back the payment when outbox event creation fails", async () => {
+    vi.spyOn(outboxEventModel, "create").mockRejectedValueOnce(
+      new Error("outbox insert failed"),
+    );
+
+    await expect(
+      service.createPayment(1200, clientIdempotencyKey),
+    ).rejects.toThrow("outbox insert failed");
+
+    await expect(
+      paymentModel.countDocuments({ clientIdempotencyKey }),
+    ).resolves.toBe(0);
+    await expect(
+      outboxEventModel.countDocuments({}),
+    ).resolves.toBe(0);
   });
 
   it("replays the existing payment for the same key and amount", async () => {
@@ -100,6 +151,9 @@ describe("PaymentsService (MongoDB integration)", () => {
     await expect(
       paymentModel.countDocuments({ clientIdempotencyKey }),
     ).resolves.toBe(1);
+    await expect(
+      outboxEventModel.countDocuments({}),
+    ).resolves.toBe(1);
   });
 
   it("creates exactly one document for concurrent requests with the same key and amount", async () => {
@@ -116,6 +170,9 @@ describe("PaymentsService (MongoDB integration)", () => {
     await expect(
       paymentModel.countDocuments({ clientIdempotencyKey }),
     ).resolves.toBe(1);
+    await expect(
+      outboxEventModel.countDocuments({}),
+    ).resolves.toBe(1);
   });
 
   it("returns HTTP 409 for a different amount and leaves one document", async () => {
@@ -126,6 +183,9 @@ describe("PaymentsService (MongoDB integration)", () => {
     ).rejects.toBeInstanceOf(ConflictException);
     await expect(
       paymentModel.countDocuments({ clientIdempotencyKey }),
+    ).resolves.toBe(1);
+    await expect(
+      outboxEventModel.countDocuments({}),
     ).resolves.toBe(1);
   });
 });

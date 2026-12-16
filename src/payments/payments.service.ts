@@ -7,12 +7,19 @@ import {
   PaymentDocument,
   PaymentStatus,
 } from "./schemas/payment.schema.js";
+import {
+  OutboxEvent,
+  OutboxEventDocument,
+  OutboxEventStatus,
+} from "./schemas/outbox-event.schema.js";
 
 @Injectable()
 export class PaymentsService {
   constructor(
     @InjectModel(Payment.name)
     private readonly paymentModel: Model<PaymentDocument>,
+    @InjectModel(OutboxEvent.name)
+    private readonly outboxEventModel: Model<OutboxEventDocument>,
   ) {}
 
   async createPayment(
@@ -30,14 +37,49 @@ export class PaymentsService {
       return this.returnIfRequestMatches(existingPayment, requestHash);
     }
 
+    const session = await this.paymentModel.db.startSession();
+
     try {
-      return await this.paymentModel.create({
-        amount,
-        status: PaymentStatus.Processing,
-        clientIdempotencyKey,
-        gatewayIdempotencyKey: randomUUID(),
-        requestHash,
+      let createdPayment: PaymentDocument | undefined;
+
+      await session.withTransaction(async () => {
+        const [payment] = await this.paymentModel.create(
+          [
+            {
+              amount,
+              status: PaymentStatus.Processing,
+              clientIdempotencyKey,
+              gatewayIdempotencyKey: randomUUID(),
+              requestHash,
+            },
+          ],
+          { session },
+        );
+        createdPayment = payment;
+
+        await this.outboxEventModel.create(
+          [
+            {
+              eventId: randomUUID(),
+              eventType: "payment.created",
+              aggregateId: payment._id.toString(),
+              payload: {
+                paymentId: payment._id.toString(),
+                amount: payment.amount,
+                status: payment.status,
+              },
+              status: OutboxEventStatus.Pending,
+            },
+          ],
+          { session },
+        );
       });
+
+      if (!createdPayment) {
+        throw new Error("Payment transaction completed without a payment.");
+      }
+
+      return createdPayment;
     } catch (error) {
       if (!isDuplicateKeyError(error)) {
         throw error;
@@ -51,6 +93,8 @@ export class PaymentsService {
       }
 
       return this.returnIfRequestMatches(paymentAfterConflict, requestHash);
+    } finally {
+      await session.endSession();
     }
   }
 
