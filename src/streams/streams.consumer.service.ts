@@ -1,5 +1,6 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import type { RedisClientType } from "redis";
+import { PaymentEventProcessor } from "../payments/payment-event-processor.service.js";
 import { RedisService } from "../redis/redis.service.js";
 
 const STREAM_NAME = "payments:events";
@@ -17,7 +18,10 @@ export class StreamsConsumerService implements OnModuleInit, OnModuleDestroy {
   private isStopping = false;
   private worker: Promise<void> | undefined;
 
-  constructor(private readonly redisService: RedisService) {
+  constructor(
+    private readonly redisService: RedisService,
+    private readonly paymentEventProcessor: PaymentEventProcessor,
+  ) {
     this.consumer = this.redisService.getClient().duplicate();
   }
 
@@ -74,7 +78,7 @@ export class StreamsConsumerService implements OnModuleInit, OnModuleDestroy {
 
       for (const stream of streams) {
         for (const message of stream.messages) {
-          console.log("Received payment event:", message.id, message.message);
+          await this.processAndAcknowledge(message, false);
         }
       }
     }
@@ -100,10 +104,83 @@ export class StreamsConsumerService implements OnModuleInit, OnModuleDestroy {
             message.id,
             message.message,
           );
+          await this.processAndAcknowledge(message, true);
         }
       }
 
       nextId = result.nextId;
     } while (nextId !== RECOVERY_START_ID);
   }
+
+  private async processAndAcknowledge(
+    message: { id: string; message: Record<string, string> },
+    recovered: boolean,
+  ): Promise<void> {
+    let result: "processed" | "duplicate";
+
+    try {
+      const event = parsePaymentEvent(message.message);
+      result = await this.paymentEventProcessor.process(event);
+    } catch (error) {
+      console.error(
+        "Payment event failed; leaving message unacknowledged:",
+        message.id,
+        error,
+      );
+      return;
+    }
+
+    try {
+      await this.consumer.xAck(STREAM_NAME, CONSUMER_GROUP, message.id);
+    } catch (error) {
+      console.error("Could not acknowledge payment event:", message.id, error);
+      return;
+    }
+
+    if (result === "processed") {
+      console.log(
+        recovered ? "Processed recovered payment event:" : "Processed payment event:",
+        message.id,
+      );
+      return;
+    }
+
+    console.log(
+      recovered
+        ? "Acknowledged recovered duplicate payment event:"
+        : "Acknowledged duplicate payment event:",
+      message.id,
+    );
+  }
+}
+
+function parsePaymentEvent(fields: Record<string, string>): unknown {
+  if (typeof fields !== "object" || fields === null) {
+    throw new Error("Payment event fields must be an object.");
+  }
+
+  const { eventId, eventType, aggregateId, payload: serializedPayload } = fields;
+  if (
+    typeof eventId !== "string" ||
+    eventId.trim() === "" ||
+    typeof eventType !== "string" ||
+    eventType.trim() === "" ||
+    typeof aggregateId !== "string" ||
+    aggregateId.trim() === "" ||
+    typeof serializedPayload !== "string" ||
+    serializedPayload.trim() === ""
+  ) {
+    throw new Error("Payment event is missing required Redis fields.");
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(serializedPayload);
+  } catch (error) {
+    throw new Error("Payment event payload must be valid JSON.", {
+      cause: error,
+    });
+  }
+
+  return { eventId, eventType, aggregateId, payload };
 }
